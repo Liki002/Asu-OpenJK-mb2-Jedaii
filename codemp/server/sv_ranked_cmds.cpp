@@ -1781,7 +1781,53 @@ void SV_Ranked_Pazaak_EndMatch(client_t *cl, int winnerId, int loserId, int pot)
   if (loserId >= 0 && loserId < sv_maxclients->integer) s_pzMatches[loserId].inMatch = qfalse;
 }
 
+// ---- Ranked command usage counters (summary line CMD_STATS in ranked.log) ----
+static char s_cmdNames[64][24];
+static int s_cmdCounts[64];
+static int s_cmdNum = 0;
+
+void SV_Ranked_CountCommand(const char *cmd) {
+  if (!cmd || cmd[0] != '!')
+    return;
+  char name[24];
+  int n = 0;
+  for (const char *c = cmd; *c && *c != ' ' && n < (int)sizeof(name) - 1; c++)
+    name[n++] = (char)tolower((unsigned char)*c);
+  name[n] = 0;
+  for (int i = 0; i < s_cmdNum; i++) {
+    if (!strcmp(s_cmdNames[i], name)) {
+      s_cmdCounts[i]++;
+      return;
+    }
+  }
+  if (s_cmdNum < 64) {
+    Q_strncpyz(s_cmdNames[s_cmdNum], name, sizeof(s_cmdNames[0]));
+    s_cmdCounts[s_cmdNum] = 1;
+    s_cmdNum++;
+  }
+}
+
+void SV_Ranked_FlushCommandStats(void) {
+  if (s_cmdNum == 0)
+    return;
+  char line[900];
+  line[0] = 0;
+  for (int i = 0; i < s_cmdNum; i++)
+    Q_strcat(line, sizeof(line), va("%s%s=%d", i ? " " : "", s_cmdNames[i], s_cmdCounts[i]));
+  SV_Ranked_Log("CMD_STATS: %s", line);
+  s_cmdNum = 0;
+}
+
+static qboolean SV_Ranked_ProcessCommand_Impl(client_t *cl, const char *chatText);
+
 qboolean SV_Ranked_ProcessCommand(client_t *cl, const char *chatText) {
+  qboolean handled = SV_Ranked_ProcessCommand_Impl(cl, chatText);
+  if (handled && chatText && chatText[0] == '!')
+    SV_Ranked_CountCommand(chatText);
+  return handled;
+}
+
+static qboolean SV_Ranked_ProcessCommand_Impl(client_t *cl, const char *chatText) {
   if (!chatText || chatText[0] == '\0')
     return qfalse;
 

@@ -276,6 +276,84 @@ static void SV_Ranked_BroadcastOpen(const char *fmt, ...) {
 
 /*
 ==================
+SV_Ranked_CurrentDuelElo - a player's duel Elo right now: the account's duel
+Elo when logged in, otherwise the guest's in-memory session Elo (1000 at start).
+==================
+*/
+static int SV_Ranked_CurrentDuelElo(int clientNum) {
+  if (clientNum < 0 || clientNum >= MAX_CLIENTS)
+    return 1000;
+  rankedMatchState_t *r = &sv_rankedPlayers[clientNum];
+  if (r->loggedIn && r->username[0]) {
+    cJSON *acc = SV_Ranked_GetAccount(r->username);
+    cJSON *modes = acc ? cJSON_GetObjectItemCaseSensitive(acc, "modes") : NULL;
+    cJSON *duel = modes ? cJSON_GetObjectItemCaseSensitive(modes, "duel") : NULL;
+    cJSON *elo = duel ? cJSON_GetObjectItemCaseSensitive(duel, "elo") : NULL;
+    if (elo && cJSON_IsNumber(elo))
+      return elo->valueint;
+    return 1000;
+  }
+  return r->tempElo > 0 ? r->tempElo : 1000;
+}
+
+/*
+==================
+Small shared helpers for the round / team features
+==================
+*/
+static int SV_Ranked_SettingInt(const char *key, int def) {
+  cJSON *p = SV_Ranked_GetSetting(key);
+  return (p && cJSON_IsNumber(p)) ? p->valueint : def;
+}
+
+// Team of a player: 1 = red, 2 = blue, 0 = unknown / spectator.
+static int SV_Ranked_ClientTeam(int clientNum) {
+  if (clientNum < 0 || clientNum >= sv_maxclients->integer)
+    return 0;
+  const char *t = NULL;
+  char *cs = sv.configstrings[CS_PLAYERS + clientNum];
+  if (cs && *cs) {
+    t = Info_ValueForKey(cs, "team");
+    if (!t || !*t)
+      t = Info_ValueForKey(cs, "t");
+  }
+  if (!t || !*t)
+    t = Info_ValueForKey(svs.clients[clientNum].userinfo, "team");
+  if (!t || !*t)
+    return 0;
+  if (t[0] == 'r' || t[0] == 'R')
+    return 1;
+  if (t[0] == 'b' || t[0] == 'B')
+    return 2;
+  int v = atoi(t);
+  return (v == 1 || v == 2) ? v : 0;
+}
+
+// Today's date (UTC) as YYYYMMDD, for once-per-day rewards.
+static int SV_Ranked_TodayUTC(void) {
+  time_t now = time(NULL);
+  struct tm *g = gmtime(&now);
+  return g ? (g->tm_year + 1900) * 10000 + (g->tm_mon + 1) * 100 + g->tm_mday : 0;
+}
+
+// Marks a once-per-day reward as claimed on the account; true the first time today.
+static qboolean SV_Ranked_ClaimDaily(cJSON *acc, const char *key) {
+  if (!acc)
+    return qfalse;
+  int today = SV_Ranked_TodayUTC();
+  cJSON *p = cJSON_GetObjectItemCaseSensitive(acc, key);
+  if (p && cJSON_IsNumber(p) && p->valueint == today)
+    return qfalse;
+  cJSON_DeleteItemFromObject(acc, key);
+  cJSON_AddNumberToObject(acc, key, today);
+  return qtrue;
+}
+
+// Objectives completed per team this round (index 1 = red, 2 = blue).
+static int sv_roundTeamObjectives[3];
+
+/*
+==================
 GetModeDataForAccount  – helper to safely fetch/create per-mode JSON sub-object
 ==================
 */
@@ -722,7 +800,7 @@ void SV_Ranked_ProcessKill(int killerId, int victimId, int mod,
       char u1[64], u2[64];
       SV_Ranked_GetLogUsername(victimId, u1, sizeof(u1));
       SV_Ranked_GetLogUsername(oppId, u2, sizeof(u2));
-      SV_Ranked_Log("DUEL: %s def %s | %s +0 (1000) | %s -0 (1000) [Cancelled]", u1, u2, u1, u2);
+      SV_Ranked_Log("DUEL: %s def %s | %s +0 (%d) | %s -0 (%d) [Cancelled]", u1, u2, u1, SV_Ranked_CurrentDuelElo(victimId), u2, SV_Ranked_CurrentDuelElo(oppId));
 
       SV_SendServerCommand(
           NULL, "print \"^3Duel cancelled due to suicide/world death.\n\"");
@@ -808,7 +886,7 @@ void SV_Ranked_ProcessKill(int killerId, int victimId, int mod,
     if (vState) {
         vState->roundDeaths++;
         if (vState->loggedIn) {
-            cJSON *acc = SV_Ranked_GetAccount(victimName);
+            cJSON *acc = SV_Ranked_GetAccount(vState->username);
             if (acc) {
                 const char *mode = SV_Ranked_GetActiveMode();
                 cJSON *modesObj = cJSON_GetObjectItemCaseSensitive(acc, "modes");
@@ -878,10 +956,38 @@ void SV_Ranked_ProcessKill(int killerId, int victimId, int mod,
         EXEC_APPEND,
         va("sv_centerprint all \"^1TEAM KILL! ^7%s ^7betrayed ^1%s^7!\"\n",
            killerName, victimName));
+    kState->roundTeamKills++;
+    int tkXp = SV_Ranked_SettingInt("teamkill_xp_penalty", 20);
+    int tkCr = SV_Ranked_SettingInt("teamkill_credit_penalty", 5);
+    // Repeat team kills in the same round cost double
+    if (kState->roundTeamKills >= 2) {
+      tkXp *= 2;
+      tkCr *= 2;
+    }
     if (kState->loggedIn) {
+      cJSON *tkAcc = SV_Ranked_GetAccount(kState->username);
+      cJSON *tkXpPtr = tkAcc ? cJSON_GetObjectItemCaseSensitive(tkAcc, "xp") : NULL;
+      int haveXp = (tkXpPtr && cJSON_IsNumber(tkXpPtr)) ? tkXpPtr->valueint : 0;
+      if (tkXp > haveXp)
+        tkXp = haveXp;   // never below 0 XP
+      if (tkXp < 0)
+        tkXp = 0;
       SV_SendServerCommand(killerCl,
-                           "print \"^1WARNING: ^7Team Kill! (-3 Elo)\n\"");
-      UpdateAccountStats(kState->username, killerName, -3, 0, 0, 0, NULL);
+                           "print \"^1WARNING: ^7Team Kill! ^1(-3 Elo, -%d XP, -%d Credits)\n\"",
+                           tkXp, tkCr);
+      UpdateAccountStats(kState->username, killerName, -3, -tkXp, 0, 0, NULL);
+      if (tkCr > 0)
+        UpdateAccountCredits(kState->username, -tkCr);
+      SV_Ranked_MarkAccountsDirty();
+    }
+    if (kState->roundTeamKills == 3) {
+      SV_SendServerCommand(NULL, "chat \"^1%s ^7has killed ^13 teammates ^7this round.\"", killerName);
+    }
+    {
+      char tkUser[64];
+      SV_Ranked_GetLogUsername(killerId, tkUser, sizeof(tkUser));
+      SV_Ranked_Log("TEAMKILL: %s (%s) killed teammate %s (mode=%s, round_tk=%d)",
+                    killerName, tkUser, victimName, SV_Ranked_GetActiveMode(), kState->roundTeamKills);
     }
     // Victim deaths still count
     vState->roundDeaths++;
@@ -1401,6 +1507,11 @@ void SV_Ranked_ProcessObjectiveComplete(int clientNum) {
 
   rankedMatchState_t *mState = &sv_rankedPlayers[clientNum];
   mState->roundObjective++;
+  {
+    int objTeam = SV_Ranked_ClientTeam(clientNum);
+    if (objTeam == 1 || objTeam == 2)
+      sv_roundTeamObjectives[objTeam]++;
+  }
 
   Com_Printf("[RANKED] Objective completed by client %d (%s) | roundObjs=%d\n",
              clientNum, cl->name, mState->roundObjective);
@@ -1431,8 +1542,8 @@ void SV_Ranked_ProcessObjectiveComplete(int clientNum) {
   }
 
   SV_SendServerCommand(NULL, "chat \"^5OBJECTIVE COMPLETE! ^7%s completed the objective! ^3(+50 Credits)\"", cl->name);
-  SV_Ranked_Log("OBJECTIVE: %s (%s) completed an objective (mode=%s)",
-                cl->name, mState->loggedIn ? mState->username : "guest", modeStr);
+  SV_Ranked_Log("OBJECTIVE: %s (%s) completed an objective (mode=%s, team=%d)",
+                cl->name, mState->loggedIn ? mState->username : "guest", modeStr, SV_Ranked_ClientTeam(clientNum));
 }
 
 /*
@@ -1617,6 +1728,48 @@ void SV_Ranked_ProcessRoundEnd(int winnerTeam) {
                              svs.clients[mvpSlot].name);
       }
     }
+
+    // MVP XP in every team mode (config mvp_xp, default 50; needs at least 4 players with impact)
+    {
+      int mvpXp = SV_Ranked_SettingInt("mvp_xp", 50);
+      int mvpSlot = tops[0].clientNum;
+      rankedMatchState_t *mvpState = &sv_rankedPlayers[mvpSlot];
+      if (mvpXp > 0 && numValid >= 4 && tops[0].impact > 0.0f && mvpState->loggedIn && mvpState->username[0]) {
+        UpdateAccountStats(mvpState->username, svs.clients[mvpSlot].name, 0, mvpXp, 0, 0, NULL);
+        SV_SendServerCommand(svs.clients + mvpSlot, "print \"^3ROUND MVP! ^2+%d XP\n\"", mvpXp);
+      }
+    }
+  }
+
+  // Objective victory: the winning team completed at least one objective this round
+  const qboolean objectiveWin =
+      (winnerTeam == 1 || winnerTeam == 2) && sv_roundTeamObjectives[winnerTeam] > 0 ? qtrue : qfalse;
+  const int objTeamXp = SV_Ranked_SettingInt("objective_team_bonus_xp", 25);
+  const int objTeamCr = SV_Ranked_SettingInt("objective_team_bonus_credits", 15);
+  if (objectiveWin && (objTeamXp > 0 || objTeamCr > 0)) {
+    SV_SendServerCommand(NULL, "chat \"^5OBJECTIVE VICTORY! %s ^7played the objective: ^2+%d XP ^3+%d Credits ^7each.\"",
+                         winnerTeam == 1 ? "^1Red Team" : "^4Blue Team", objTeamXp, objTeamCr);
+  }
+
+  // Round summary line for ranked.log
+  {
+    int teamCount[3] = {0, 0, 0};
+    int tks = 0;
+    for (int i = 0; i < sv_maxclients->integer; i++) {
+      if (svs.clients[i].state < CS_ACTIVE)
+        continue;
+      int t = SV_Ranked_ClientTeam(i);
+      if (t == 1 || t == 2)
+        teamCount[t]++;
+      tks += sv_rankedPlayers[i].roundTeamKills;
+    }
+    char mvpUser[64] = "-";
+    if (numValid > 0)
+      SV_Ranked_GetLogUsername(tops[0].clientNum, mvpUser, sizeof(mvpUser));
+    SV_Ranked_Log("ROUND_END: mode=%s winner=%s players=%d (red %d / blue %d) objectives red=%d blue=%d teamkills=%d mvp=%s",
+                  modeStr, winnerTeam == 1 ? "red" : winnerTeam == 2 ? "blue" : "none",
+                  teamCount[1] + teamCount[2], teamCount[1], teamCount[2],
+                  sv_roundTeamObjectives[1], sv_roundTeamObjectives[2], tks, mvpUser);
   }
 
   // 4. Per-player Elo, Stats, and Rewards calculation
@@ -1708,6 +1861,37 @@ void SV_Ranked_ProcessRoundEnd(int winnerTeam) {
       if (impact >= 6.0f) crTeamWin += 10; // High impact bonus credits
       UpdateAccountCredits(mState->username, crTeamWin);
 
+      // Objective victory bonus for everyone on the winning team
+      if (objectiveWin) {
+        if (objTeamXp > 0)
+          UpdateAccountStats(mState->username, cl->name, 0, objTeamXp, 0, 0, NULL);
+        if (objTeamCr > 0)
+          UpdateAccountCredits(mState->username, objTeamCr);
+      }
+
+      // First round win of the day (UTC); needs a real round (2+ players per team)
+      {
+        int dXp = SV_Ranked_SettingInt("daily_first_win_xp", 100);
+        int dCr = SV_Ranked_SettingInt("daily_first_win_credits", 50);
+        int sameTeam = 0, otherTeam = 0;
+        for (int j = 0; j < sv_maxclients->integer; j++) {
+          if (svs.clients[j].state < CS_ACTIVE)
+            continue;
+          int tj = SV_Ranked_ClientTeam(j);
+          if (tj == thisTeam) sameTeam++;
+          else if (tj == 1 || tj == 2) otherTeam++;
+        }
+        if ((dXp > 0 || dCr > 0) && sameTeam >= 2 && otherTeam >= 2 &&
+            SV_Ranked_ClaimDaily(SV_Ranked_GetAccount(mState->username), "daily_round_win_day")) {
+          if (dXp > 0)
+            UpdateAccountStats(mState->username, cl->name, 0, dXp, 0, 0, NULL);
+          if (dCr > 0)
+            UpdateAccountCredits(mState->username, dCr);
+          SV_SendServerCommand(cl, "chat \"^3FIRST WIN OF THE DAY! ^2+%d XP ^3+%d Credits\"", dXp, dCr);
+          SV_Ranked_Log("DAILY: %s first round win of the day (+%d XP, +%d CR)", mState->username, dXp, dCr);
+        }
+      }
+
       // Quest 8: Deathless – win a round with 0 deaths 3 times
       if (mState->roundDeaths == 0 && !Q_stricmp(modeStr, "open")) {
         cJSON *dlacc = SV_Ranked_GetAccount(mState->username);
@@ -1760,6 +1944,21 @@ void SV_Ranked_ProcessRoundEnd(int winnerTeam) {
     }
 
   reset_player:
+    // Personal round summary (only for players who did something this round)
+    if (cl->state >= CS_ACTIVE &&
+        (mState->roundKills || mState->roundAssists || mState->roundObjective || mState->roundDeaths)) {
+      int place = 0;
+      for (int p = 0; p < numValid; p++)
+        if (tops[p].clientNum == i) { place = p + 1; break; }
+      if (place > 0)
+        SV_SendServerCommand(cl, "print \"^5Your round: ^7%d kills, %d assists, %d objectives, %d deaths ^5| impact %.1f ^5| place %d of %d\n\"",
+                             mState->roundKills, mState->roundAssists, mState->roundObjective, mState->roundDeaths,
+                             impact, place, numValid);
+      else
+        SV_SendServerCommand(cl, "print \"^5Your round: ^7%d kills, %d assists, %d objectives, %d deaths\n\"",
+                             mState->roundKills, mState->roundAssists, mState->roundObjective, mState->roundDeaths);
+    }
+    mState->roundTeamKills = 0;
     mState->roundKills = 0;
     mState->roundEliminations = 0;
     mState->roundDeaths = 0;
@@ -1775,6 +1974,7 @@ void SV_Ranked_ProcessRoundEnd(int winnerTeam) {
   }
 
   sv_ranked_firstBlood = qfalse;
+  sv_roundTeamObjectives[1] = sv_roundTeamObjectives[2] = 0;
   Com_Printf("[RANKED] ====== ROUND END COMPLETE ======\n");
 
   SV_Ranked_SaveAccounts();
@@ -1959,8 +2159,8 @@ void SV_Ranked_DuelStart(int p1, int p2) {
   }
   cJSON *e1ptr = m1 ? cJSON_GetObjectItemCaseSensitive(m1, "elo") : NULL;
   cJSON *e2ptr = m2 ? cJSON_GetObjectItemCaseSensitive(m2, "elo") : NULL;
-  int p1mmr = e1ptr ? e1ptr->valueint : 1000;
-  int p2mmr = e2ptr ? e2ptr->valueint : 1000;
+  int p1mmr = e1ptr ? e1ptr->valueint : SV_Ranked_CurrentDuelElo(p1);
+  int p2mmr = e2ptr ? e2ptr->valueint : SV_Ranked_CurrentDuelElo(p2);
 
   SV_SendServerCommand(
       NULL, "print \"^5%s ^7[^2%d Elo^7] ^3VS ^5%s ^7[^2%d Elo^7]\n\"",
@@ -2421,41 +2621,39 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
     if ((ptr = cJSON_GetObjectItemCaseSensitive(mLose, "streak"))) lStreak = ptr->valueint;
   }
 
-  int newWMmr = wMmr + CalculateDuelElo(wMmr, lMmr, qtrue, wWins + wLosses);
-  int newLMmr = lMmr + CalculateDuelElo(lMmr, wMmr, qfalse, lWins + lLosses);
+  // ---- ELO (zero-sum) ----
+  // Both players play for one stake: the winner gains exactly what the loser
+  // loses. Bonuses raise the stake and protections lower it, for both sides,
+  // so duels no longer create Elo out of nothing. Only a player still in
+  // placement (first 10 duels) keeps a separate, faster-moving change, and a
+  // purchased Elo Boost stays winner-only.
+  int wGames = wWins + wLosses;
+  int lGames = lWins + lLosses;
+  double winStake = (double)CalculateDuelElo(wMmr, lMmr, qtrue, wGames);
+  double loseStake = -(double)CalculateDuelElo(lMmr, wMmr, qfalse, lGames);
+  if (wGames >= 10 && lGames >= 10) {
+    double shared = (winStake + loseStake) / 2.0;
+    winStake = shared;
+    loseStake = shared;
+  }
 
-  int winEloChange = newWMmr - wMmr;
-  int loseEloChange = newLMmr - lMmr;
+  int eloBonus = 0;        // added to the stake (both sides)
+  double eloScale = 1.0;   // multiplies the stake (both sides)
 
   int streakBonus = wStreak / 2;
-  if (streakBonus > 10)
-    streakBonus = 10;
+  if (streakBonus > 5)
+    streakBonus = 5;
   // High-Tier Stakes Symmetry (1600+ Platinum/Diamond/Master)
   if (wMmr >= 1600 && lMmr >= 1600 && streakBonus > 3) {
     streakBonus = 3;
   }
-  winEloChange += streakBonus;
+  eloBonus += streakBonus;
 
-  int upsetBonus = 0;
   if (lMmr - wMmr > 150) {
-    upsetBonus = (lMmr - wMmr) / 40;
+    int upsetBonus = (lMmr - wMmr) / 40;
     if (upsetBonus > 12)
       upsetBonus = 12;
-    winEloChange += upsetBonus;
-  }
-
-  Com_Printf("[RANKED] DuelEnd: Bonuses applied. winEloChange now %d\n",
-             winEloChange);
-
-  // Elo Boost shop effect (+15%)
-  if (rWin->activeEloBoost) {
-    winEloChange = (int)((double)winEloChange * 1.15);
-    if (winEloChange < 1)
-      winEloChange = 1;
-    rWin->activeEloBoost = 0;
-    SV_SendServerCommand(
-        svs.clients + winnerId,
-        "print \"^5[Elo Boost] ^7+15%% Elo bonus applied this duel!\n\"");
+    eloBonus += upsetBonus;
   }
 
   // Anti-Farm consecutive rematch tracking
@@ -2473,32 +2671,28 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
   else if (rWin->consecutiveSameOpponentCount >= 5) rematchMultiplier = 0.25;
 
   if (rematchMultiplier < 1.0) {
-    winEloChange = (int)round((double)winEloChange * rematchMultiplier);
-    if (winEloChange < 1) winEloChange = 1;
-    loseEloChange = (int)round((double)loseEloChange * rematchMultiplier);
-    if (loseEloChange > -1) loseEloChange = -1;
+    eloScale *= rematchMultiplier;
     // the format goes straight to SV_SendServerCommand (a va() result would be read as a format string a second time)
     SV_SendServerCommand(svs.clients + winnerId, "print \"^3[Anti-Farm] ^7Consecutive duel #%d vs same opponent (Elo scaled to %d%%)\n\"", rWin->consecutiveSameOpponentCount, (int)(rematchMultiplier * 100));
   }
 
-  // Close Fight Mitigation: If loser brought winner below 25 HP or 20 BP, reduce loser's penalty by 30%
+  // Close Fight: if the loser brought the winner below 25 HP or 20 BP, 30% less Elo is at stake
   if (winHealth < 25 || (currentWinBP > 0 && currentWinBP < 20)) {
-    loseEloChange = (int)round((double)loseEloChange * 0.70);
-    if (loseEloChange > -1) loseEloChange = -1;
-    SV_SendServerCommand(NULL, "print \"^6[VALIANT EFFORT] ^5%s ^7fought hard and nearly defeated ^5%s^7 (-30%% Elo Loss Shielded)!\n\"",
+    eloScale *= 0.70;
+    SV_SendServerCommand(NULL, "print \"^6[VALIANT EFFORT] ^5%s ^7fought hard and nearly defeated ^5%s^7 (-30%% Elo at stake)!\n\"",
                          svs.clients[loserId].name, svs.clients[winnerId].name);
   }
 
   // Flawless Defense Bonus (+2 Elo): 100 HP and >= 90 BP
   if (winHealth >= 100 && currentWinBP >= 90) {
-    winEloChange += 2;
+    eloBonus += 2;
     SV_SendServerCommand(NULL, va("print \"^3[FLAWLESS DEFENSE] ^5%s ^7dominated ^1%s ^7with an impenetrable defense (100 HP, %d BP)! (+2 Bonus Elo)\n\"",
                                  svs.clients[winnerId].name, svs.clients[loserId].name, currentWinBP));
   }
 
   // Clutch Comeback Bonus (+3 Elo): Winner dropped below 15 HP or <= 10 BP
   if (winHealth <= 15 || (currentWinBP > 0 && currentWinBP <= 10) || rWin->minDuelBP <= 10) {
-    winEloChange += 3;
+    eloBonus += 3;
     SV_SendServerCommand(NULL, va("print \"^2[CLUTCH COMEBACK] ^5%s ^7survived on the brink (%d HP, %d BP) and defeated ^1%s^7! (+3 Bonus Elo)\n\"",
                                  svs.clients[winnerId].name, winHealth, currentWinBP, svs.clients[loserId].name));
   }
@@ -2515,7 +2709,7 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
 
   // Disarm Finisher: Fatal blow landed while opponent was currently disarmed (saber knocked away) (+2 Bonus Elo)
   if (rLose->isCurrentlyDisarmed) {
-    winEloChange += 2;
+    eloBonus += 2;
     SV_SendServerCommand(NULL, va("print \"^3[DISARM FINISHER] ^5%s ^7struck down ^1%s ^7while disarmed! (+2 Bonus Elo)\n\"",
                                  svs.clients[winnerId].name, svs.clients[loserId].name));
     Com_Printf("[RANKED] DISARM FINISHER: %s defeated disarmed %s (+2 Bonus Elo)\n",
@@ -2524,14 +2718,36 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
                   svs.clients[winnerId].name, svs.clients[loserId].name);
   }
 
-  // Loser Mitigation
+  // All bonuses together are capped (config elo_bonus_cap, default 8)
+  {
+    cJSON *bonusCapPtr = SV_Ranked_GetSetting("elo_bonus_cap");
+    int bonusCap = bonusCapPtr ? bonusCapPtr->valueint : 8;
+    if (bonusCap >= 0 && eloBonus > bonusCap)
+      eloBonus = bonusCap;
+  }
+
+  // Loser Mitigation: a player on a win streak risks a bit less (2.5% per streak win, max 50%)
   int cappedLStreak = lStreak > 20 ? 20 : lStreak;
-  double lossReductionPercent = cappedLStreak * 0.025;
-  loseEloChange =
-      (int)round((double)loseEloChange * (1.0 - lossReductionPercent));
+  eloScale *= (1.0 - cappedLStreak * 0.025);
 
   // Duration tracking
   int durationSecs = (svs.time - rWin->duelStartTime) / 1000;
+
+  // 3-9s duels: the stake scales with the duration
+  if (durationSecs >= 3 && durationSecs < 10 && !isDisconnect)
+    eloScale *= (double)durationSecs / 10.0;
+
+  // Provisional Calibration Dampening (Anti-Smurf Safeguard for registered vs registered):
+  // if the winner is a new account (< 20 duels), less Elo is at stake.
+  if (rWin->loggedIn && rLose->loggedIn && wGames < 20)
+    eloScale *= (double)wGames / 20.0;
+
+  int winEloChange = (int)round((winStake + eloBonus) * eloScale);
+  int loseEloChange = -(int)round((loseStake + eloBonus) * eloScale);
+  if (winEloChange < 1)
+    winEloChange = 1;
+  if (loseEloChange > -1)
+    loseEloChange = -1;
 
   // Ultra-fast duel cap: <3s duels give minimal Elo swing
   if (durationSecs < 3 && !isDisconnect) {
@@ -2539,12 +2755,18 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
     loseEloChange = -1;
   }
 
-  // Existing duration scaling for 3-9s duels
-  if (durationSecs >= 3 && durationSecs < 10 && !isDisconnect) {
-    double mod = (double)durationSecs / 10.0;
-    loseEloChange = (int)round((double)loseEloChange * mod);
-    if (loseEloChange > -1)
-      loseEloChange = -1;
+  Com_Printf("[RANKED] DuelEnd: stake win=%.1f lose=%.1f bonus=%d scale=%.2f -> %+d / %d\n",
+             winStake, loseStake, eloBonus, eloScale, winEloChange, loseEloChange);
+
+  // Elo Boost shop effect (+15%, winner only)
+  if (rWin->activeEloBoost) {
+    winEloChange = (int)((double)winEloChange * 1.15);
+    if (winEloChange < 1)
+      winEloChange = 1;
+    rWin->activeEloBoost = 0;
+    SV_SendServerCommand(
+        svs.clients + winnerId,
+        "print \"^5[Elo Boost] ^7+15%% Elo bonus applied this duel!\n\"");
   }
 
   if (isDisconnect) {
@@ -2552,7 +2774,7 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
     loseEloChange -= 5;
   }
 
-  // 1. Guest/Temp player matching overrides (Visual ELO for guests, safety for registered)
+  // Guest/Temp player matching overrides (Visual ELO for guests, safety for registered)
   bool isGuestWin = !rWin->loggedIn;
   bool isGuestLose = !rLose->loggedIn;
 
@@ -2564,20 +2786,6 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
     if (!isGuestLose) {
       // Loser is registered, opponent is guest -> registered gets -1 ELO
       loseEloChange = -1;
-    }
-  } else {
-    // 2. Provisional Calibration Dampening (Anti-Smurf Safeguard for registered vs registered)
-    // If the winner is a new account (total games < 20), dampen the registered loser's ELO loss.
-    int winnerGames = wWins + wLosses;
-    if (winnerGames < 20 && loseEloChange < 0) {
-      double scale = (double)winnerGames / 20.0;
-      if (scale < 0.0) scale = 0.0;
-      int dampLoss = (int)round((double)loseEloChange * scale);
-      // Ensure the loser loses at least -1 ELO if they had a negative change
-      if (dampLoss > -1) {
-        dampLoss = -1;
-      }
-      loseEloChange = dampLoss;
     }
   }
 
@@ -2662,6 +2870,20 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
     UpdateAccountCredits(rWin->username, wCr);
     // Daily quest: duel wins
     SV_Ranked_ProgressQuest(rWin->username, "duel_wins", 1, &svs.clients[winnerId]);
+
+    // First duel win of the day (UTC), only against a registered opponent and a real fight (10s+)
+    if (rLose->loggedIn && aLose && !isDisconnect && durationSecs >= 10) {
+      int dXp = SV_Ranked_SettingInt("daily_first_win_xp", 100);
+      int dCr = SV_Ranked_SettingInt("daily_first_win_credits", 50);
+      if ((dXp > 0 || dCr > 0) && SV_Ranked_ClaimDaily(aWin, "daily_duel_win_day")) {
+        if (dXp > 0)
+          UpdateAccountStats(rWin->username, svs.clients[winnerId].name, 0, dXp, 0, 0, NULL);
+        if (dCr > 0)
+          UpdateAccountCredits(rWin->username, dCr);
+        SV_SendServerCommand(svs.clients + winnerId, "chat \"^3FIRST DUEL WIN OF THE DAY! ^2+%d XP ^3+%d Credits\"", dXp, dCr);
+        SV_Ranked_Log("DAILY: %s first duel win of the day (+%d XP, +%d CR)", rWin->username, dXp, dCr);
+      }
+    }
   }
   if (rLose->loggedIn && aLose) {
     UpdateAccountStats(rLose->username, svs.clients[loserId].name, 0, 0, 0, 1, NULL);
@@ -2730,7 +2952,17 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
   }
 
   // ---- DUEL WIN STREAK MILESTONES (every 5 wins) ----
+  // A win against a guest (no account) keeps the streak alive but does not add
+  // to it, so streak rewards cannot be farmed on guests (config
+  // streak_count_guests 1 counts them again).
+  qboolean winCountsForStreak = rLose->loggedIn ? qtrue : qfalse;
   {
+    cJSON *scg = SV_Ranked_GetSetting("streak_count_guests");
+    if (scg && scg->valueint)
+      winCountsForStreak = qtrue;
+  }
+  int savedWinStreak = winCountsForStreak ? wStreak + 1 : wStreak;
+  if (winCountsForStreak) {
     int newStreak = wStreak + 1;
     if (newStreak > 0 && newStreak % 5 == 0) {
       cJSON *sBountyPtr = SV_Ranked_GetSetting("streak_bounty_factor");
@@ -2761,24 +2993,53 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
   AnnounceSpecialDuelResults(winnerId, loserId);
 
   // ---- WINNER RANK UP ----
-  if (rWin->loggedIn && aWin) {
-    const char *oldRankWin = SV_Ranked_GetTitle(wMmr, aWin);
-    const char *newRankWin = SV_Ranked_GetTitle(wMmr + winEloChange, aWin);
-    if (Q_stricmp(oldRankWin, newRankWin) != 0 && (winEloChange > 0)) {
-      SV_SendServerCommand(NULL,
-                           "chat \"^2PROMOTION! ^7%s ^7has reached ^5%s^7!\"",
-                           svs.clients[winnerId].name, newRankWin);
-      SV_SendServerCommand(svs.clients + winnerId, "cp \"^2PROMOTED!\n^5%s\"",
-                           newRankWin);
-      cJSON *crPromoPtr = SV_Ranked_GetSetting("credits_per_promotion");
-      int crPromo = crPromoPtr ? crPromoPtr->valueint : 500;
-      UpdateAccountCredits(rWin->username, crPromo);
-      // Daily quest: get promoted via dueling
-      SV_Ranked_ProgressQuest(rWin->username, "d_rankups", 1, &svs.clients[winnerId]);
-      SV_Ranked_Log("RANK: %s PROMOTED from %s to %s", rWin->username, oldRankWin, newRankWin);
-      // Achievement: first rank up
-      SV_Ranked_GrantAchievement(rWin->username, "rank_up", &svs.clients[winnerId]);
+  // Ranks use a demotion buffer (rank_demote_buffer) and the promotion reward
+  // is only paid the first time a rank is reached (best_rank_idx), so a player
+  // hovering around a threshold no longer gets PROMOTED/DEMOTED every duel.
+  if (rWin->loggedIn && aWin && mWin) {
+    int newElo = wMmr + winEloChange;
+    int oldIdx = SV_Ranked_HeldRankIndex(mWin, wMmr);
+    int plainIdx = SV_Ranked_RankIndexForElo(newElo);
+    int newIdx = plainIdx > oldIdx ? plainIdx : oldIdx;
+    cJSON *bestPtr = cJSON_GetObjectItemCaseSensitive(mWin, "best_rank_idx");
+    int bestIdx = (bestPtr && cJSON_IsNumber(bestPtr)) ? bestPtr->valueint : oldIdx;
+    if (bestIdx < oldIdx)
+      bestIdx = oldIdx;
+
+    cJSON_DeleteItemFromObject(mWin, "rank_idx");
+    cJSON_AddNumberToObject(mWin, "rank_idx", newIdx);
+
+    cJSON *override = cJSON_GetObjectItemCaseSensitive(aWin, "custom_rank_override");
+    qboolean hasOverride = (override && cJSON_IsString(override) && override->valuestring && override->valuestring[0]) ? qtrue : qfalse;
+
+    if (newIdx > oldIdx && !hasOverride) {
+      const char *oldRankWin = SV_Ranked_GetTitle(SV_Ranked_RankThreshold(oldIdx), NULL);
+      const char *newRankWin = SV_Ranked_GetTitle(SV_Ranked_RankThreshold(newIdx), NULL);
+      if (newIdx > bestIdx) {
+        SV_SendServerCommand(NULL,
+                             "chat \"^2PROMOTION! ^7%s ^7has reached ^5%s^7!\"",
+                             svs.clients[winnerId].name, newRankWin);
+        SV_SendServerCommand(svs.clients + winnerId, "cp \"^2PROMOTED!\n^5%s\"",
+                             newRankWin);
+        cJSON *crPromoPtr = SV_Ranked_GetSetting("credits_per_promotion");
+        int crPromo = crPromoPtr ? crPromoPtr->valueint : 500;
+        UpdateAccountCredits(rWin->username, crPromo);
+        // Daily quest: get promoted via dueling
+        SV_Ranked_ProgressQuest(rWin->username, "d_rankups", 1, &svs.clients[winnerId]);
+        SV_Ranked_Log("RANK: %s PROMOTED from %s to %s", rWin->username, oldRankWin, newRankWin);
+        // Achievement: first rank up
+        SV_Ranked_GrantAchievement(rWin->username, "rank_up", &svs.clients[winnerId]);
+      } else {
+        // Re-reaching a rank held before: short note, no reward
+        SV_SendServerCommand(svs.clients + winnerId,
+                             "print \"^7You are back to %s^7.\n\"", newRankWin);
+        SV_Ranked_Log("RANK: %s back to %s (no reward, best rank already reached)", rWin->username, newRankWin);
+      }
     }
+    if (newIdx > bestIdx)
+      bestIdx = newIdx;
+    cJSON_DeleteItemFromObject(mWin, "best_rank_idx");
+    cJSON_AddNumberToObject(mWin, "best_rank_idx", bestIdx);
   }
 
   // ---- DUEL ACHIEVEMENT CHECKS ----
@@ -2801,10 +3062,27 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
   }
 
   // ---- LOSER RANK DEMOTION ----
-  if (rLose->loggedIn && aLose) {
-    const char *oldRankLose = SV_Ranked_GetTitle(lMmr, aLose);
-    const char *newRankLose = SV_Ranked_GetTitle(lMmr + loseEloChange, aLose);
-    if (Q_stricmp(oldRankLose, newRankLose) != 0 && (loseEloChange < 0)) {
+  // Only demoted after dropping rank_demote_buffer (default 25) below the threshold.
+  if (rLose->loggedIn && aLose && mLose) {
+    int newElo = lMmr + loseEloChange;
+    int oldIdx = SV_Ranked_HeldRankIndex(mLose, lMmr);
+    int newIdx = oldIdx;
+    if (newElo < SV_Ranked_RankThreshold(oldIdx) - SV_Ranked_RankDemoteBuffer())
+      newIdx = SV_Ranked_RankIndexForElo(newElo);
+    if (newIdx > oldIdx)
+      newIdx = oldIdx;
+
+    cJSON_DeleteItemFromObject(mLose, "rank_idx");
+    cJSON_AddNumberToObject(mLose, "rank_idx", newIdx);
+    if (!cJSON_GetObjectItemCaseSensitive(mLose, "best_rank_idx"))
+      cJSON_AddNumberToObject(mLose, "best_rank_idx", oldIdx);
+
+    cJSON *override = cJSON_GetObjectItemCaseSensitive(aLose, "custom_rank_override");
+    qboolean hasOverride = (override && cJSON_IsString(override) && override->valuestring && override->valuestring[0]) ? qtrue : qfalse;
+
+    if (newIdx < oldIdx && !hasOverride) {
+      const char *oldRankLose = SV_Ranked_GetTitle(SV_Ranked_RankThreshold(oldIdx), NULL);
+      const char *newRankLose = SV_Ranked_GetTitle(SV_Ranked_RankThreshold(newIdx), NULL);
       SV_SendServerCommand(NULL,
                            "chat \"^1DEMOTION. ^7%s ^7has dropped to ^1%s^7.\"",
                            svs.clients[loserId].name, newRankLose);
@@ -2856,15 +3134,15 @@ void SV_Ranked_DuelEnd(int winnerId, int loserId, int isTie, int isDisconnect,
       cJSON_AddNumberToObject(mWin, "wins", wWins + 1);
 
     if (cJSON_GetObjectItemCaseSensitive(mWin, "streak"))
-      cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(mWin, "streak"), wStreak + 1);
+      cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(mWin, "streak"), savedWinStreak);
     else
-      cJSON_AddNumberToObject(mWin, "streak", wStreak + 1);
+      cJSON_AddNumberToObject(mWin, "streak", savedWinStreak);
 
     cJSON *hs = cJSON_GetObjectItemCaseSensitive(mWin, "highest_streak");
     if (hs) {
-      if (wStreak + 1 > hs->valueint) cJSON_SetNumberValue(hs, wStreak + 1);
+      if (savedWinStreak > hs->valueint) cJSON_SetNumberValue(hs, savedWinStreak);
     } else {
-      cJSON_AddNumberToObject(mWin, "highest_streak", wStreak + 1);
+      cJSON_AddNumberToObject(mWin, "highest_streak", savedWinStreak);
     }
 
     // ---- DUEL STATS (duration & MOD badges) ----
@@ -3323,8 +3601,10 @@ void SV_Ranked_ProcessRoundStart(void) {
     sv_rankedPlayers[i].roundLootDrops = 0;
     sv_rankedPlayers[i].roundKills = 0;
     sv_rankedPlayers[i].roundDeaths = 0;
+    sv_rankedPlayers[i].roundTeamKills = 0;
     Com_Memset(sv_rankedPlayers[i].killsOnPlayers, 0, sizeof(sv_rankedPlayers[i].killsOnPlayers));
   }
+  sv_roundTeamObjectives[1] = sv_roundTeamObjectives[2] = 0;
 
   if (sv_hotPotatoEnabled && !sv_hotPotatoActive) {
     int count = 0;
@@ -3650,6 +3930,41 @@ void SV_Ranked_Logic_Frame(void) {
   SV_Ranked_Trivia_Frame();
   SV_Ranked_Vote_Frame();
 
+  // Low-player hint: with only a few players online, FA / Legends rounds are mostly empty.
+  // Every lowpop_hint_minutes (default 10, 0 = off) suggest voting a small-group mode.
+  {
+    static int lastLowPopHint = 0;
+    int hintMin = SV_Ranked_SettingInt("lowpop_hint_minutes", 10);
+    int hintBelow = SV_Ranked_SettingInt("lowpop_hint_players", 6);
+    const char *lpMode = SV_Ranked_GetActiveMode();
+    if (hintMin > 0 && (!Q_stricmp(lpMode, "fa") || !Q_stricmp(lpMode, "legends"))) {
+      if (lastLowPopHint == 0 || svs.time < lastLowPopHint)
+        lastLowPopHint = svs.time;
+      if (svs.time - lastLowPopHint >= hintMin * 60000) {
+        lastLowPopHint = svs.time;
+        int humans = 0;
+        for (int i = 0; i < sv_maxclients->integer; i++)
+          if (svs.clients[i].state == CS_ACTIVE && svs.clients[i].netchan.remoteAddress.type != NA_BOT)
+            humans++;
+        if (humans >= 2 && humans < hintBelow) {
+          SV_SendServerCommand(NULL, "chat \"^3Only %d players online. ^7Small groups have more fun in ^5Open ^7or ^5Duel^7: vote with ^5!rtm^7.\"", humans);
+          SV_Ranked_Log("LOWPOP: hint shown (%d players, mode=%s)", humans, lpMode);
+        }
+      }
+    }
+  }
+
+  // Ranked command usage: one summary line in ranked.log every 30 minutes
+  {
+    static int lastCmdStats = 0;
+    if (lastCmdStats == 0 || svs.time < lastCmdStats)
+      lastCmdStats = svs.time;
+    if (svs.time - lastCmdStats >= 30 * 60000) {
+      lastCmdStats = svs.time;
+      SV_Ranked_FlushCommandStats();
+    }
+  }
+
   // Passive XP logic (1 XP every 180 seconds = 3 minutes)
   static int lastPassiveXPTime = 0;
   if (lastPassiveXPTime == 0) {
@@ -3914,6 +4229,11 @@ void SV_Ranked_HotPotatoHandleKill(int killerId, int victimId) {
 }
 
 void SV_Ranked_MapChange(void) {
+  SV_Ranked_FlushCommandStats();
+  sv_roundTeamObjectives[1] = sv_roundTeamObjectives[2] = 0;
+  for (int i = 0; i < sv_maxclients->integer && i < 64; i++)
+    sv_rankedPlayers[i].roundTeamKills = 0;
+
   // Clear any active duels
   for (int i = 0; i < 64; i++) {
     if (sv_rankedPlayers[i].inDuel) {
@@ -3926,7 +4246,7 @@ void SV_Ranked_MapChange(void) {
         char u1[64], u2[64];
         SV_Ranked_GetLogUsername(i, u1, sizeof(u1));
         SV_Ranked_GetLogUsername(oppId, u2, sizeof(u2));
-        SV_Ranked_Log("DUEL: %s def %s | %s +0 (1000) | %s -0 (1000) [Cancelled]", u1, u2, u1, u2);
+        SV_Ranked_Log("DUEL: %s def %s | %s +0 (%d) | %s -0 (%d) [Cancelled]", u1, u2, u1, SV_Ranked_CurrentDuelElo(i), u2, SV_Ranked_CurrentDuelElo(oppId));
       }
     }
     sv_rankedPlayers[i].inDuel = qfalse;

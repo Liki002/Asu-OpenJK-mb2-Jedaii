@@ -13,6 +13,7 @@
 #include "server.h"
 #include "sv_ranked_central_core.h"
 #include "sv_ranked_central.h"
+#include "sv_ranked_db.h"
 
 static cvar_t *sv_ranked_central_enable = NULL;
 static cvar_t *sv_ranked_central_host = NULL;
@@ -45,6 +46,8 @@ void SV_Ranked_CentralFrame(void) {
                           Cvar_VariableString("sv_ranked_serverid"), sv_ranked_central_secret->string,
                           Ranked_CentralClock, Ranked_CentralLog);
     CentralCore_Enable(sv_ranked_central_enable->integer);
+    if (sv_ranked_central_enable->integer)
+      SV_Ranked_DropDiskAccountCache();   // accounts.json may have been read before server.cfg enabled central mode
   }
   CentralCore_Frame();
   SV_Ranked_Central_Tick();

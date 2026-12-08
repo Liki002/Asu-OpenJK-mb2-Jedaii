@@ -149,7 +149,14 @@ void SV_Ranked_Log(const char *fmt, ...) {
   FS_FOpenFileByMode(RANKED_LOG_PATH, &f, FS_APPEND);
   if (f) {
     FS_Write(logLine, (int)strlen(logLine), f);
+    int size = FS_FTell(f);
     FS_FCloseFile(f);
+
+    // Rotate at 20 MB: ranked.log -> ranked.log.1 (the previous .1 is dropped)
+    if (size > 20 * 1024 * 1024) {
+      FS_HomeRemove("ranked/ranked.log.1");
+      FS_Rename(RANKED_LOG_PATH, "ranked/ranked.log.1");
+    }
   }
 }
 
@@ -265,6 +272,36 @@ static void Ranked_EnsureDefaultConfig(void) {
         help, "elo_max_swing",
         "Hard cap on FR gained or lost per single duel. Default: 50.");
     cJSON_AddStringToObject(
+        help, "elo_bonus_cap",
+        "Maximum total bonus Elo (streak, upset, flawless, clutch, disarm) added "
+        "to a duel's stake. The loser pays it too (zero-sum). Default: 8.");
+    cJSON_AddStringToObject(
+        help, "rank_demote_buffer",
+        "A rank is only lost after dropping this far below its threshold, so "
+        "ranks do not flip back and forth. Default: 25.");
+    cJSON_AddStringToObject(
+        help, "streak_count_guests",
+        "1 = duel wins against guests (no account) count toward win streaks "
+        "and streak rewards. Default: 0.");
+    cJSON_AddStringToObject(help, "teamkill_xp_penalty",
+                            "XP lost per team kill (doubled from the 2nd team kill in a round, never below 0 XP). Default: 20.");
+    cJSON_AddStringToObject(help, "teamkill_credit_penalty",
+                            "Credits lost per team kill (doubled from the 2nd team kill in a round). Default: 5.");
+    cJSON_AddStringToObject(help, "objective_team_bonus_xp",
+                            "XP for every winning-team player when their team completed an objective in that round. Default: 25.");
+    cJSON_AddStringToObject(help, "objective_team_bonus_credits",
+                            "Credits for every winning-team player when their team completed an objective in that round. Default: 15.");
+    cJSON_AddStringToObject(help, "mvp_xp",
+                            "XP for the round MVP in team modes (needs 4+ players with impact). Default: 50.");
+    cJSON_AddStringToObject(help, "daily_first_win_xp",
+                            "XP for the first round win and the first duel win of the day (UTC). Default: 100.");
+    cJSON_AddStringToObject(help, "daily_first_win_credits",
+                            "Credits for the first round win and the first duel win of the day (UTC). Default: 50.");
+    cJSON_AddStringToObject(help, "lowpop_hint_minutes",
+                            "FA / Legends: minutes between 'vote Open or Duel with !rtm' hints when few players are online. 0 = off. Default: 10.");
+    cJSON_AddStringToObject(help, "lowpop_hint_players",
+                            "The low-player hint is shown below this many players (and with at least 2). Default: 6.");
+    cJSON_AddStringToObject(
         help, "duel_win_credits",
         "Credits awarded to the winner of a ranked duel. Default: 25.");
     cJSON_AddStringToObject(help, "duel_loss_credits",
@@ -341,6 +378,42 @@ static void Ranked_EnsureDefaultConfig(void) {
   }
   if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "elo_max_swing")) {
     cJSON_AddNumberToObject(rankedConfig, "elo_max_swing", 50);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "elo_bonus_cap")) {
+    cJSON_AddNumberToObject(rankedConfig, "elo_bonus_cap", 8);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "rank_demote_buffer")) {
+    cJSON_AddNumberToObject(rankedConfig, "rank_demote_buffer", 25);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "streak_count_guests")) {
+    cJSON_AddNumberToObject(rankedConfig, "streak_count_guests", 0);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "teamkill_xp_penalty")) {
+    cJSON_AddNumberToObject(rankedConfig, "teamkill_xp_penalty", 20);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "teamkill_credit_penalty")) {
+    cJSON_AddNumberToObject(rankedConfig, "teamkill_credit_penalty", 5);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "objective_team_bonus_xp")) {
+    cJSON_AddNumberToObject(rankedConfig, "objective_team_bonus_xp", 25);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "objective_team_bonus_credits")) {
+    cJSON_AddNumberToObject(rankedConfig, "objective_team_bonus_credits", 15);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "mvp_xp")) {
+    cJSON_AddNumberToObject(rankedConfig, "mvp_xp", 50);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "daily_first_win_xp")) {
+    cJSON_AddNumberToObject(rankedConfig, "daily_first_win_xp", 100);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "daily_first_win_credits")) {
+    cJSON_AddNumberToObject(rankedConfig, "daily_first_win_credits", 50);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "lowpop_hint_minutes")) {
+    cJSON_AddNumberToObject(rankedConfig, "lowpop_hint_minutes", 10);
+  }
+  if (!cJSON_GetObjectItemCaseSensitive(rankedConfig, "lowpop_hint_players")) {
+    cJSON_AddNumberToObject(rankedConfig, "lowpop_hint_players", 6);
   }
 
   // Duel economy
@@ -521,6 +594,9 @@ const char *SV_Ranked_GetActiveMode(void) {
   return "open";
 }
 
+// True while the cache holds accounts read from accounts.json (dropped once central mode is on).
+static qboolean s_accountsFromDisk = qfalse;
+
 void SV_Ranked_LoadAccounts(void) {
   if (SV_Ranked_CentralEnabled()) {
     // central mode: the cache only holds accounts checked out to this server, never read from disk
@@ -543,6 +619,31 @@ void SV_Ranked_LoadAccounts(void) {
   if (accountsDB)
     cJSON_Delete(accountsDB);
   accountsDB = root;
+  s_accountsFromDisk = qtrue;
+}
+
+void SV_Ranked_DropDiskAccountCache(void) {
+  if (!s_accountsFromDisk || !accountsDB)
+    return;
+  s_accountsFromDisk = qfalse;
+  int dropped = 0;
+  for (cJSON *child = accountsDB->child; child;) {
+    cJSON *next = child->next;
+    bool inUse = false;
+    for (int i = 0; i < sv_maxclients->integer && i < RANKED_MAX_CLIENTS; ++i)
+      if (svs.clients[i].state >= CS_CONNECTED && sv_rankedPlayers[i].loggedIn && child->string &&
+          !Q_stricmp(sv_rankedPlayers[i].username, child->string))
+        inUse = true;
+    if (!inUse && child->string) {
+      cJSON_DeleteItemFromObject(accountsDB, child->string);
+      dropped++;
+    }
+    child = next;
+  }
+  if (dropped > 0) {
+    Com_Printf("[RANKED-CENTRAL] Central mode: ignored %d accounts read from accounts.json\n", dropped);
+    SV_Ranked_Log("CENTRAL: dropped %d accounts.json accounts from the cache (central mode)", dropped);
+  }
 }
 
 void SV_Ranked_SyncTopLevelFields(cJSON *acc);
@@ -997,8 +1098,12 @@ void SV_Ranked_AutoRegisterByGUID(client_t *cl) {
   if (!accountsDB)
     SV_Ranked_LoadAccounts();
 
-  // Look up existing account by GUID
-  cJSON *acc = SV_Ranked_GetAccountByGUID(guid);
+  // Look up existing account by GUID. In central mode (legacy call) use exactly the
+  // account the service just handed over, never another cached copy with this GUID.
+  const char *centralUser = SV_Ranked_Central_InLegacyCall() ? SV_Ranked_Central_LegacyUsername() : "";
+  cJSON *acc = centralUser[0] ? SV_Ranked_GetAccount(centralUser) : SV_Ranked_GetAccountByGUID(guid);
+  if (!acc && centralUser[0])
+    return;   // central mode: accounts are only created by the service, never here
   if (!acc) {
     // Reload accounts from disk in case sync bridge recently added/updated this player
     SV_Ranked_LoadAccounts();
@@ -1326,6 +1431,77 @@ int SV_Ranked_CalculateLevel(int xp) {
   return (xp / perLevel) + 1;
 }
 
+// -----------------------------------------------------------------------------
+// Rank ladder helpers
+// -----------------------------------------------------------------------------
+static cJSON *SV_Ranked_RankThresholdsArray(void) {
+  extern cJSON *rankedConfig;
+  if (!rankedConfig)
+    return NULL;
+  cJSON *titles = cJSON_GetObjectItemCaseSensitive(rankedConfig, "rank_titles");
+  cJSON *thresh = cJSON_GetObjectItemCaseSensitive(rankedConfig, "rank_thresholds");
+  if (!titles || !thresh || !cJSON_IsArray(titles) || !cJSON_IsArray(thresh))
+    return NULL;
+  return thresh;
+}
+
+int SV_Ranked_RankCount(void) {
+  extern cJSON *rankedConfig;
+  cJSON *thresh = SV_Ranked_RankThresholdsArray();
+  if (!thresh)
+    return 5; // hard fallback ladder below
+  int tCount = cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(rankedConfig, "rank_titles"));
+  int thCount = cJSON_GetArraySize(thresh);
+  int n = (tCount < thCount) ? tCount : thCount;
+  return n > 0 ? n : 5;
+}
+
+int SV_Ranked_RankThreshold(int idx) {
+  static const int fallback[5] = {0, 1500, 2000, 2500, 3000};
+  cJSON *thresh = SV_Ranked_RankThresholdsArray();
+  if (!thresh || cJSON_GetArraySize(thresh) <= 0)
+    return (idx >= 0 && idx < 5) ? fallback[idx] : 0;
+  cJSON *th = cJSON_GetArrayItem(thresh, idx);
+  return (th && cJSON_IsNumber(th)) ? th->valueint : 0;
+}
+
+int SV_Ranked_RankIndexForElo(int fr) {
+  int n = SV_Ranked_RankCount();
+  int idx = 0;
+  for (int i = 0; i < n; ++i) {
+    if (fr >= SV_Ranked_RankThreshold(i))
+      idx = i;
+  }
+  return idx;
+}
+
+int SV_Ranked_RankDemoteBuffer(void) {
+  cJSON *b = SV_Ranked_GetSetting("rank_demote_buffer");
+  int v = b ? b->valueint : 25;
+  return v < 0 ? 0 : v;
+}
+
+// The rank a player holds at this Elo: the stored rank_idx while the Elo is
+// still inside that rank's band (threshold - buffer up to the next threshold),
+// otherwise the plain rank for the Elo.
+int SV_Ranked_HeldRankIndex(cJSON *modeData, int fr) {
+  int plain = SV_Ranked_RankIndexForElo(fr);
+  if (!modeData)
+    return plain;
+  cJSON *held = cJSON_GetObjectItemCaseSensitive(modeData, "rank_idx");
+  if (!held || !cJSON_IsNumber(held))
+    return plain;
+  int idx = held->valueint;
+  int n = SV_Ranked_RankCount();
+  if (idx < 0 || idx >= n)
+    return plain;
+  int low = SV_Ranked_RankThreshold(idx) - SV_Ranked_RankDemoteBuffer();
+  int high = (idx + 1 < n) ? SV_Ranked_RankThreshold(idx + 1) : 0x7fffffff;
+  if (fr >= low && fr < high)
+    return idx;
+  return plain;
+}
+
 const char *SV_Ranked_GetTitle(int fr, cJSON *acc) {
   extern cJSON *rankedConfig;
 
@@ -1340,6 +1516,14 @@ const char *SV_Ranked_GetTitle(int fr, cJSON *acc) {
   // 2. Compute dynamic rank if valid arrays exist in the config
   //   "rank_titles": ["Youngling", "Padawan", ...]
   //   "rank_thresholds": [0, 1500, ...]
+  // A held rank (modes.<active mode>.rank_idx) wins while the Elo is still in its band.
+  int heldIdx = -1;
+  if (acc) {
+    cJSON *modes = cJSON_GetObjectItemCaseSensitive(acc, "modes");
+    cJSON *md = modes ? cJSON_GetObjectItemCaseSensitive(modes, SV_Ranked_GetActiveMode()) : NULL;
+    if (md && cJSON_GetObjectItemCaseSensitive(md, "rank_idx"))
+      heldIdx = SV_Ranked_HeldRankIndex(md, fr);
+  }
   if (rankedConfig) {
     cJSON *titles =
         cJSON_GetObjectItemCaseSensitive(rankedConfig, "rank_titles");
@@ -1359,6 +1543,8 @@ const char *SV_Ranked_GetTitle(int fr, cJSON *acc) {
           if (fr >= th->valueint)
             idx = i;
         }
+        if (heldIdx >= 0 && heldIdx < n)
+          idx = heldIdx;
 
         cJSON *tt = cJSON_GetArrayItem(titles, idx);
         if (tt && cJSON_IsString(tt) && tt->valuestring && tt->valuestring[0]) {

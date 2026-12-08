@@ -14,6 +14,7 @@ qboolean SV_Ranked_CentralEnabled(void);   // enabled (accounts come from the se
 struct client_s;
 void SV_Ranked_Central_Tick(void);
 qboolean SV_Ranked_Central_InLegacyCall(void);
+const char *SV_Ranked_Central_LegacyUsername(void); // account the service just handed over (during the legacy call)
 void SV_Ranked_Central_OnClientConnect(struct client_s *cl);
 void SV_Ranked_Central_Login(struct client_s *cl, const char *username, const char *password);
 void SV_Ranked_Central_ChangePassword(struct client_s *cl, const char *newPassword);

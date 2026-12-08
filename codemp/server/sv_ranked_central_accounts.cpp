@@ -40,6 +40,7 @@ bool s_inFlight[MAXC];                // a get/register for this slot is on the 
 int s_inFlightSince[MAXC];
 bool s_notifiedTemp[MAXC];
 bool s_inLegacyCall = false;
+char s_legacyUsername[MAX_AUTH_STRING];   // the account handed to the legacy login code
 int s_lastTick = 0;
 int s_lastTouch = 0;
 
@@ -134,6 +135,28 @@ void InstallAccount(const char *username, cJSON *account, const char *guid) {
   if (guid && guid[0]) {
     cJSON_DeleteItemFromObject(copy, "engine_guid");
     cJSON_AddStringToObject(copy, "engine_guid", guid);
+
+    // Drop other cached accounts with this GUID that nobody here is logged into, so a
+    // GUID lookup can never land on an old copy (e.g. a leftover accounts.json entry).
+    for (cJSON *child = accountsDB->child; child;) {
+      cJSON *next = child->next;
+      cJSON *eg = cJSON_GetObjectItemCaseSensitive(child, "engine_guid");
+      cJSON *g = cJSON_GetObjectItemCaseSensitive(child, "guid");
+      bool sameGuid = (eg && cJSON_IsString(eg) && eg->valuestring && !Q_stricmp(eg->valuestring, guid)) ||
+                      (g && cJSON_IsString(g) && g->valuestring && !Q_stricmp(g->valuestring, guid));
+      if (sameGuid && child->string && Q_stricmp(child->string, username)) {
+        bool inUse = false;
+        for (int i = 0; i < sv_maxclients->integer && i < MAXC; ++i)
+          if (svs.clients[i].state >= CS_CONNECTED && sv_rankedPlayers[i].loggedIn &&
+              !Q_stricmp(sv_rankedPlayers[i].username, child->string))
+            inUse = true;
+        if (!inUse) {
+          SV_Ranked_Log("CENTRAL: dropped cached account '%s' (same GUID as '%s')", child->string, username);
+          cJSON_DeleteItemFromObject(accountsDB, child->string);
+        }
+      }
+      child = next;
+    }
   }
   cJSON_DeleteItemFromObject(copy, "password");
   cJSON_DeleteItemFromObject(copy, "password_hash");
@@ -186,9 +209,11 @@ void OnRegister(void *p, int ok, cJSON *res) {
   client_t *cl = &svs.clients[c->n];
   InstallAccount(username->valuestring, account, c->guid);
   s_wantAccount[c->n] = false;
+  Q_strncpyz(s_legacyUsername, username->valuestring, sizeof(s_legacyUsername));
   s_inLegacyCall = true;
-  SV_Ranked_AutoRegisterByGUID(cl);   // finds the cached account by GUID and runs the normal login
+  SV_Ranked_AutoRegisterByGUID(cl);   // logs into the account the service just handed over
   s_inLegacyCall = false;
+  s_legacyUsername[0] = '\0';
 
   if (password && cJSON_IsString(password)) {
     SV_SendServerCommand(cl, "print \"^5[RANKED] ^2New ranked account created!\n\"");
@@ -227,9 +252,11 @@ void OnGet(void *p, int ok, cJSON *res) {
     client_t *cl = &svs.clients[n];
     InstallAccount(username->valuestring, account, c->guid);
     s_wantAccount[n] = false;
+    Q_strncpyz(s_legacyUsername, username->valuestring, sizeof(s_legacyUsername));
     s_inLegacyCall = true;
     SV_Ranked_AutoRegisterByGUID(cl);
     s_inLegacyCall = false;
+    s_legacyUsername[0] = '\0';
     cJSON *acc = SV_Ranked_GetAccount(username->valuestring);
     if (acc) s_lastPush[n] = Render(acc);
     s_lastPushTime[n] = Sys_Milliseconds();
@@ -388,6 +415,7 @@ void OnPassReply(void *p, int ok, cJSON *res) {
 // ---------------------------------------------------------------------------------------------------------
 
 qboolean SV_Ranked_Central_InLegacyCall(void) { return s_inLegacyCall ? qtrue : qfalse; }
+const char *SV_Ranked_Central_LegacyUsername(void) { return s_inLegacyCall ? s_legacyUsername : ""; }
 
 // Called by SV_Ranked_AutoRegisterByGUID in central mode instead of the file based lookup.
 void SV_Ranked_Central_OnClientConnect(client_t *cl) {

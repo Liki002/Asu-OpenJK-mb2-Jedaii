@@ -20,6 +20,7 @@ typedef struct {
   int roundObjective;     // Objective completions this round
   int roundLootDrops;     // Objective loot drops this round (cap)
   int roundSpawns;        // Spawns this round (1 = initial, >1 = reinforcements used)
+  int roundTeamKills;     // Team kills this round (ranked penalty escalates)
   qboolean roundSurvived; // True if alive at round end
   int latestTeamId; // To identify if they are Red or Blue for match win
   int killStreak;
@@ -135,6 +136,21 @@ void UpdateAccountCredits(const char *username, int credDelta);
 const char *SV_Ranked_GetItemDisplayName(const char *key);
 int SV_Ranked_CalculateLevel(int xp);
 const char* SV_Ranked_GetTitle(int fr, struct cJSON *acc = 0);
+// Rank ladder helpers (rank_titles / rank_thresholds in config.json).
+// A player keeps the rank they hold (modes.<mode>.rank_idx) until they drop
+// rank_demote_buffer (default 25) below its threshold, so ranks do not flip
+// back and forth around a threshold.
+int SV_Ranked_RankCount(void);
+// Central mode: drops accounts that were read from accounts.json at startup
+// (before server.cfg enabled central mode) so they can never be logged into.
+void SV_Ranked_DropDiskAccountCache(void);
+// Usage counters for ranked chat commands (CMD_STATS line in ranked.log).
+void SV_Ranked_CountCommand(const char *cmd);
+void SV_Ranked_FlushCommandStats(void);
+int SV_Ranked_RankIndexForElo(int fr);
+int SV_Ranked_RankThreshold(int idx);
+int SV_Ranked_RankDemoteBuffer(void);
+int SV_Ranked_HeldRankIndex(struct cJSON *modeData, int fr);
 
 // Match Updates
 void SV_Ranked_ClientConnect(client_t *cl);
